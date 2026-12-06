@@ -142,6 +142,8 @@ python3 main.py
 
 * [OpenCC Gov For Rime](https://github.com/soizo/OpenCCGovForRime)  维护者：[SoizoKtantas](https://github.com/soizo)
 
+* [泛亞漢文語料庫（PALCC）](https://github.com/ShiraTheMogul/fanyahanwen-corpus)  维护者：[Llinos Evans](https://github.com/ShiraTheMogul)
+
 ## 「规范繁体字形转换器」使用的第三方库
 
 | 组件 | 版本 | 说明 |
