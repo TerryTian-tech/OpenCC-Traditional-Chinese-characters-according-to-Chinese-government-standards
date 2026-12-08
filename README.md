@@ -41,6 +41,9 @@ OpenCC转换的配置文件存于本仓库的“t2gov”文件夹下，使用者
 
 >考虑到部分繁体文档是使用内地的输入法软件打出来的，存在不少繁简混杂的情形，因此该方案的字表（`GovVariants.txt`）也加入了多组简→规范繁体的转换以改善繁简混杂的状态。如果使用者转换的文档本身就包含简体内容，那么应使用 `t2new_keep_simp.json` 作为方案文件，`GovVariants_keep_simp.txt` 作为字表。
 
+> [!NOTE]
+>同一 Unicode 码位在不同字体中可能显示为旧字形或新字形，这里的转换仅针对不同 Unicode 码位的字进行转换。在 SimSun 及其 Ext 系列字体中，显示为新字形的 Unicode 码位，默认不转换。
+
 繁体转换为简体的方案文件为 `t2s.json` ，字表文件名为 `TSCharacters.txt` ，词典文件名为 `TSPhrases.txt` 。
 
 只将异体字转换为简体的方案文件为 `v2s.json` ，字表文件名为 `VSCharacters.txt` ，词典文件名为 `VSPhrases.txt` 。
