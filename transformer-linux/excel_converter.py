@@ -1,0 +1,346 @@
+import codecs
+import csv
+import os
+import re
+import tempfile
+import zipfile
+
+import chardet
+from lxml import etree
+from opencc import OpenCC
+
+
+EXCEL_FILE_EXTENSIONS = ('.xlsx', '.xlsm', '.xltx', '.xltm', '.csv')
+
+_SPREADSHEET_NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
+_THREADED_COMMENTS_NS = 'http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments'
+_NS = {'x': _SPREADSHEET_NS, 'tc': _THREADED_COMMENTS_NS}
+_XML_SPACE = '{http://www.w3.org/XML/1998/namespace}space'
+_WORKSHEET_RE = re.compile(r'xl/worksheets/sheet[^/]*\.xml$')
+_COMMENTS_RE = re.compile(r'xl/comments(?:[^/]*|/[^/]+)\.xml$')
+_STANDALONE_RE = re.compile(br'standalone\s*=\s*([\"\'])(yes|no)\1', re.IGNORECASE)
+
+
+def _decode_csv(raw, force_encoding=None):
+    if force_encoding:
+        if force_encoding.lower() in ('utf-8', 'utf8') and raw.startswith(codecs.BOM_UTF8):
+            return raw.decode('utf-8-sig'), 'utf-8-sig'
+        return raw.decode(force_encoding), force_encoding
+
+    bom_encodings = (
+        (codecs.BOM_UTF32_LE, 'utf-32-le'),
+        (codecs.BOM_UTF32_BE, 'utf-32-be'),
+        (codecs.BOM_UTF8, 'utf-8-sig'),
+        (codecs.BOM_UTF16_LE, 'utf-16-le'),
+        (codecs.BOM_UTF16_BE, 'utf-16-be'),
+    )
+    for bom, encoding in bom_encodings:
+        if raw.startswith(bom):
+            return raw[len(bom):].decode(encoding), encoding
+
+    try:
+        return raw.decode('utf-8'), 'utf-8'
+    except UnicodeDecodeError:
+        pass
+
+    detection = chardet.detect(raw)
+    detected = detection.get('encoding')
+    candidates = (detected, 'gb18030', 'cp950') if detection.get('confidence', 0) >= 0.7 else (
+        'gb18030', 'cp950', detected)
+    attempted = set()
+    for encoding in candidates:
+        if not encoding or encoding.lower() in attempted:
+            continue
+        attempted.add(encoding.lower())
+        try:
+            return raw.decode(encoding), encoding
+        except (UnicodeDecodeError, LookupError):
+            continue
+    raise ValueError('无法识别 CSV 编码，请在设置中强制指定编码')
+
+
+def _encode_csv(text, encoding):
+    bom_encodings = {
+        'utf-8-sig': (codecs.BOM_UTF8, 'utf-8'),
+        'utf-16-le': (codecs.BOM_UTF16_LE, 'utf-16-le'),
+        'utf-16-be': (codecs.BOM_UTF16_BE, 'utf-16-be'),
+        'utf-32-le': (codecs.BOM_UTF32_LE, 'utf-32-le'),
+        'utf-32-be': (codecs.BOM_UTF32_BE, 'utf-32-be'),
+    }
+    bom, body_encoding = bom_encodings.get(encoding.lower(), (b'', encoding))
+    return bom + text.encode(body_encoding)
+
+
+def _detect_csv_delimiter(text):
+    try:
+        return csv.Sniffer().sniff(text[:65536], delimiters=',;\t|').delimiter
+    except csv.Error:
+        return ','
+
+
+class ExcelConverter:
+    def __init__(self, conversion_type, log_callback=None, is_cancelled_callback=None):
+        self.cc = OpenCC(conversion_type)
+        self.log_callback = log_callback
+        self.is_cancelled_callback = is_cancelled_callback
+
+    def log(self, message):
+        if self.log_callback:
+            self.log_callback(message)
+
+    def _check_cancelled(self):
+        if self.is_cancelled_callback and self.is_cancelled_callback():
+            raise InterruptedError
+
+    def _split_converted(self, texts, full_text, converted):
+        if len(full_text) == len(converted):
+            parts = []
+            position = 0
+            for text in texts:
+                next_position = position + len(text)
+                parts.append(converted[position:next_position])
+                position = next_position
+            return parts
+
+        # 前缀边界必须单调钳制，避免长短映射造成文本丢失或重复。
+        bounds = [0]
+        position = 0
+        for text in texts:
+            position += len(text)
+            converted_position = len(self.cc.convert(full_text[:position]))
+            bounds.append(min(max(converted_position, bounds[-1]), len(converted)))
+        return [converted[bounds[i]:bounds[i + 1]] for i in range(len(texts))]
+
+    def _convert_nodes(self, nodes):
+        nodes = [node for node in nodes
+                 if not node.xpath('ancestor::x:rPh', namespaces=_NS)]
+        if not nodes:
+            return 0
+
+        texts = [node.text or '' for node in nodes]
+        full_text = ''.join(texts)
+        if not full_text:
+            return 0
+        converted = self.cc.convert(full_text)
+        if converted == full_text:
+            return 0
+
+        for node, text in zip(nodes, self._split_converted(texts, full_text, converted)):
+            node.text = text
+            if text[:1].isspace() or text[-1:].isspace():
+                node.set(_XML_SPACE, 'preserve')
+        return 1
+
+    def _convert_xml(self, raw, entry_name):
+        parser = etree.XMLParser(resolve_entities=False, no_network=True, remove_blank_text=False)
+        root = etree.fromstring(raw, parser)
+
+        if entry_name == 'xl/sharedStrings.xml':
+            containers = root.xpath('./x:si', namespaces=_NS)
+            category = 'shared'
+            xpath = './/x:t'
+        elif _WORKSHEET_RE.fullmatch(entry_name):
+            containers = root.xpath('.//x:c[@t="inlineStr" and not(x:f)]/x:is', namespaces=_NS)
+            category = 'inline'
+            xpath = './/x:t'
+        elif _COMMENTS_RE.fullmatch(entry_name):
+            containers = root.xpath('.//x:comment/x:text', namespaces=_NS)
+            category = 'comments'
+            xpath = './/x:t'
+        else:
+            containers = root.xpath('.//tc:threadedComment', namespaces=_NS)
+            category = 'comments'
+            xpath = './tc:text'
+
+        changed = 0
+        for index, container in enumerate(containers, 1):
+            if index % 100 == 0:
+                self._check_cancelled()
+            changed += self._convert_nodes(container.xpath(xpath, namespaces=_NS))
+
+        declaration = raw.lstrip().startswith(b'<?xml')
+        standalone_match = _STANDALONE_RE.search(raw[:256])
+        standalone = None
+        if standalone_match:
+            standalone = standalone_match.group(2).lower() == b'yes'
+        data = etree.tostring(root, encoding='UTF-8', xml_declaration=declaration,
+                              standalone=standalone, pretty_print=False)
+        return data, category, changed
+
+    @staticmethod
+    def _target_category(entry_name):
+        if entry_name == 'xl/sharedStrings.xml' or _WORKSHEET_RE.fullmatch(entry_name):
+            return True
+        if _COMMENTS_RE.fullmatch(entry_name):
+            return True
+        return entry_name.startswith('xl/threadedComments/') and entry_name.endswith('.xml')
+
+    def _convert_csv_field(self, raw):
+        prefix = suffix = ''
+        content = raw
+        if len(raw) >= 2 and raw.startswith('"') and raw.endswith('"'):
+            prefix = suffix = '"'
+            content = raw[1:-1]
+        if content.lstrip().startswith(('=', '+', '-', '@')):
+            return raw, False, True
+        converted = self.cc.convert(content)
+        return prefix + converted + suffix, converted != content, False
+
+    def _convert_csv_text(self, text):
+        delimiter = _detect_csv_delimiter(text)
+        self.log('CSV 分隔符: {}'.format({'\t': '制表符'}.get(delimiter, delimiter)))
+        output = []
+        field_start = 0
+        field_count = changed = skipped_formulas = 0
+        in_quotes = False
+        index = 0
+
+        def append_field(end):
+            nonlocal field_count, changed, skipped_formulas
+            converted, field_changed, formula = self._convert_csv_field(text[field_start:end])
+            output.append(converted)
+            field_count += 1
+            changed += int(field_changed)
+            skipped_formulas += int(formula)
+            if field_count % 100 == 0:
+                self._check_cancelled()
+
+        while index < len(text):
+            char = text[index]
+            if in_quotes:
+                if char == '"':
+                    if index + 1 < len(text) and text[index + 1] == '"':
+                        index += 2
+                        continue
+                    in_quotes = False
+            elif char == '"' and index == field_start:
+                in_quotes = True
+            elif char == delimiter:
+                append_field(index)
+                output.append(delimiter)
+                index += 1
+                field_start = index
+                continue
+            elif char in '\r\n':
+                append_field(index)
+                if char == '\r' and index + 1 < len(text) and text[index + 1] == '\n':
+                    output.append('\r\n')
+                    index += 2
+                else:
+                    output.append(char)
+                    index += 1
+                field_start = index
+                continue
+            index += 1
+
+        if field_start < len(text):
+            append_field(len(text))
+        self.log(f'CSV 转换完成：{changed} 个字段发生转换，保留 {skipped_formulas} 个公式样式字段')
+        return ''.join(output)
+
+    def convert_csv_file(self, input_path, output_path, force_encoding=None):
+        self._check_cancelled()
+        with open(input_path, 'rb') as source:
+            raw = source.read()
+        text, encoding = _decode_csv(raw, force_encoding)
+        self.log(f'CSV 编码: {encoding}')
+        converted = self._convert_csv_text(text)
+        self._check_cancelled()
+        try:
+            data = _encode_csv(converted, encoding)
+        except UnicodeEncodeError:
+            data = codecs.BOM_UTF8 + converted.encode('utf-8')
+            self.log('原编码无法表示全部转换结果，已改用 UTF-8 BOM 保存')
+
+        output_dir = os.path.dirname(os.path.abspath(output_path))
+        fd, temp_path = tempfile.mkstemp(prefix='.csv_convert_', dir=output_dir)
+        os.close(fd)
+        try:
+            with open(temp_path, 'wb') as target:
+                target.write(data)
+            self._check_cancelled()
+            os.replace(temp_path, output_path)
+            temp_path = None
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                os.remove(temp_path)
+        return output_path
+
+    def convert_file(self, input_path, output_path):
+        stats = {'shared': 0, 'inline': 0, 'comments': 0}
+        output_dir = os.path.dirname(os.path.abspath(output_path))
+        fd, temp_path = tempfile.mkstemp(prefix='.excel_convert_', dir=output_dir)
+        os.close(fd)
+        try:
+            with zipfile.ZipFile(input_path, 'r') as source, zipfile.ZipFile(temp_path, 'w') as target:
+                target.comment = source.comment
+                names = set(source.namelist())
+                if not {'[Content_Types].xml', 'xl/workbook.xml'}.issubset(names):
+                    raise ValueError('文件缺少 Excel 工作簿必需的 OOXML 部件')
+
+                for info in source.infolist():
+                    self._check_cancelled()
+                    data = source.read(info)
+                    if self._target_category(info.filename):
+                        data, category, changed = self._convert_xml(data, info.filename)
+                        stats[category] += changed
+                    target.writestr(info, data)
+
+            self._check_cancelled()
+            os.replace(temp_path, output_path)
+            temp_path = None
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                os.remove(temp_path)
+
+        self.log('Excel 文本转换完成：共享文本 {} 项、内联单元格 {} 项、批注 {} 项'.format(
+            stats['shared'], stats['inline'], stats['comments']))
+        return output_path
+
+
+def convert_excel_file(input_path, output_folder, conversion_type, log_callback=None,
+                       is_cancelled_callback=None, keep_original_name=False, force_encoding=None):
+    """转换 OOXML Excel 工作簿或 CSV 文件。"""
+    def log(message):
+        if log_callback:
+            log_callback(message)
+
+    extension = os.path.splitext(input_path)[1].lower()
+    if not os.path.isfile(input_path):
+        log(f'错误：文件不存在 - {input_path}')
+        return False
+    if extension not in EXCEL_FILE_EXTENSIONS:
+        log('错误：Excel/CSV 转换仅支持 xlsx、xlsm、xltx、xltm、csv；旧版 xls 请先另存为 xlsx')
+        return False
+    if extension != '.csv' and not zipfile.is_zipfile(input_path):
+        log('错误：不是有效的 OOXML Excel 文件，文件可能损坏、加密或实际为旧版 xls 格式')
+        return False
+
+    output_name = os.path.basename(input_path) if keep_original_name else f'convert_{os.path.basename(input_path)}'
+    output_path = os.path.abspath(os.path.join(output_folder, output_name))
+    if os.path.normcase(os.path.abspath(input_path)) == os.path.normcase(output_path):
+        log('错误：输出路径不能与源文件相同')
+        return False
+
+    try:
+        os.makedirs(output_folder, exist_ok=True)
+        if is_cancelled_callback and is_cancelled_callback():
+            return False
+
+        log(f'正在处理 {"CSV" if extension == ".csv" else "Excel"} 文件: {os.path.basename(input_path)}')
+        converter = ExcelConverter(conversion_type, log_callback, is_cancelled_callback)
+        if extension == '.csv':
+            result = converter.convert_csv_file(input_path, output_path, force_encoding)
+        else:
+            result = converter.convert_file(input_path, output_path)
+        log(f'已保存: {result}')
+        return result
+    except InterruptedError:
+        log('Excel/CSV 转换已取消')
+        return False
+    except (OSError, ValueError, zipfile.BadZipFile, etree.XMLSyntaxError) as error:
+        log(f'处理 Excel/CSV 文件 {input_path} 时出错: {error}')
+        return False
+    except Exception as error:
+        log(f'处理 Excel/CSV 文件 {input_path} 时出错: {error}')
+        return False

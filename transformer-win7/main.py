@@ -15,6 +15,7 @@ from constants import VERSION
 from updater import UpdateChecker
 from text_converter import convert_txt_file, convert_srt_file, convert_ass_file, convert_lrc_file
 from doc_converter import convert_docx_file, convert_doc_to_docx
+from excel_converter import convert_excel_file, convert_xls_to_xlsm, EXCEL_FILE_EXTENSIONS
 from epub_converter import convert_epub_file
 from pdf_converter import convert_pdf_file
 from text_tab import AmbiguityOutputEdit, TextConversionWorker
@@ -32,7 +33,7 @@ CONVERSION_TYPES = {
 }
 
 # 支持转换的文件扩展名（文件夹模式下递归处理这些扩展名的文件，含子文件夹）
-SUPPORTED_FILE_EXTENSIONS = ['.doc', '.docx', '.txt', '.md', '.srt', '.ass', '.ssa', '.lrc', '.epub', '.pdf']
+SUPPORTED_FILE_EXTENSIONS = ['.doc', '.docx', '.txt', '.md', '.srt', '.ass', '.ssa', '.lrc', '.epub', '.pdf'] + list(EXCEL_FILE_EXTENSIONS)
 
 
 def collect_supported_files(input_path, exclude_path=None, extensions=None):
@@ -207,6 +208,36 @@ class ConversionWorker(QThread):
                         else:
                             self.log_message.emit(f"DOC文件 {os.path.basename(file_path)} 转换失败")
 
+                elif file_ext == '.xls':
+                    self.log_message.emit("检测到XLS文件，先通过Excel或WPS另存为XLSM格式...")
+                    with tempfile.TemporaryDirectory() as temp_dir:
+                        xlsm_path = convert_xls_to_xlsm(
+                            file_path, temp_dir,
+                            lambda msg: self.log_message.emit(msg),
+                            lambda: self._is_cancelled
+                        )
+                        if self._is_cancelled:
+                            return False
+                        if xlsm_path:
+                            if convert_excel_file(
+                                xlsm_path, self.output_folder, self.conversion_type,
+                                lambda msg: self.log_message.emit(msg),
+                                lambda: self._is_cancelled,
+                                force_encoding=self.force_encoding
+                            ):
+                                success_count += 1
+                        else:
+                            self.log_message.emit(f"XLS文件 {os.path.basename(file_path)} 转换失败")
+
+                elif file_ext in EXCEL_FILE_EXTENSIONS:
+                    if convert_excel_file(
+                        file_path, self.output_folder, self.conversion_type,
+                        lambda msg: self.log_message.emit(msg),
+                        lambda: self._is_cancelled,
+                        force_encoding=self.force_encoding
+                    ):
+                        success_count += 1
+
                 elif file_ext == '.txt':
                     if convert_txt_file(
                         file_path, self.output_folder, self.conversion_type,
@@ -339,6 +370,40 @@ class ConversionWorker(QThread):
                     else:
                         self.log_message.emit("DOC文件转换失败")
                         return False
+            elif file_ext == '.xls':
+                self.log_message.emit("检测到XLS文件，先通过Excel或WPS另存为XLSM格式...")
+                with tempfile.TemporaryDirectory() as temp_dir:
+                    xlsm_path = convert_xls_to_xlsm(
+                        self.input_path, temp_dir,
+                        lambda msg: self.log_message.emit(msg),
+                        lambda: self._is_cancelled
+                    )
+                    if self._is_cancelled:
+                        return False
+                    if not xlsm_path:
+                        self.log_message.emit("XLS文件转换失败")
+                        return False
+                    result = convert_excel_file(
+                        xlsm_path, self.output_folder, self.conversion_type,
+                        lambda msg: self.log_message.emit(msg),
+                        lambda: self._is_cancelled,
+                        force_encoding=self.force_encoding
+                    )
+                if result:
+                    self.progress_updated.emit(100, "转换完成!")
+                    return True
+                return False
+            elif file_ext in EXCEL_FILE_EXTENSIONS:
+                result = convert_excel_file(
+                    self.input_path, self.output_folder, self.conversion_type,
+                    lambda msg: self.log_message.emit(msg),
+                    lambda: self._is_cancelled,
+                    force_encoding=self.force_encoding
+                )
+                if result:
+                    self.progress_updated.emit(100, "转换完成!")
+                    return True
+                return False
             elif file_ext == '.txt':
                 result = convert_txt_file(
                     self.input_path, self.output_folder, self.conversion_type,
@@ -424,7 +489,7 @@ class ConversionWorker(QThread):
                 else:
                     return False
             else:
-                self.log_message.emit("错误：不支持的文件格式，仅支持doc、docx、txt、md、srt、ass、ssa、lrc、epub、pdf文件")
+                self.log_message.emit("错误：不支持的文件格式，仅支持doc、docx、txt、md、srt、ass、ssa、lrc、epub、pdf、xls、xlsx、xlsm、xltx、xltm、csv文件")
                 return False
 
         # 处理文件夹
@@ -443,7 +508,7 @@ class ConversionWorker(QThread):
                     exts_display = '、'.join(e.lstrip('.') for e in self.folder_extensions)
                     self.log_message.emit(f"在指定文件夹（含子文件夹）中未找到指定类型的文件（{exts_display}）")
                 else:
-                    self.log_message.emit("在指定文件夹（含子文件夹）中未找到支持的doc、docx、txt、md、srt、ass、ssa、lrc、epub、pdf文件")
+                    self.log_message.emit("在指定文件夹（含子文件夹）中未找到支持的doc、docx、txt、md、srt、ass、ssa、lrc、epub、pdf、xls、xlsx、xlsm、xltx、xltm、csv文件")
                 return False
 
             self.log_message.emit(f"找到 {len(supported_files)} 个文件待处理")
@@ -520,6 +585,38 @@ class ConversionWorker(QThread):
                                 self.log_message.emit(f"繁简转换 {filename} 时出错: {str(e)}")
                         else:
                             self.log_message.emit(f"DOC文件 {filename} 转换失败")
+
+                elif file_ext == '.xls':
+                    self.log_message.emit("检测到XLS文件，先通过Excel或WPS另存为XLSM格式...")
+                    with tempfile.TemporaryDirectory() as temp_dir:
+                        xlsm_path = convert_xls_to_xlsm(
+                            file_path, temp_dir,
+                            lambda msg: self.log_message.emit(msg),
+                            lambda: self._is_cancelled
+                        )
+                        if self._is_cancelled:
+                            return False
+                        if xlsm_path:
+                            if convert_excel_file(
+                                xlsm_path, output_folder, self.conversion_type,
+                                lambda msg: self.log_message.emit(msg),
+                                lambda: self._is_cancelled,
+                                keep_original_name=keep_name,
+                                force_encoding=self.force_encoding
+                            ):
+                                success_count += 1
+                        else:
+                            self.log_message.emit(f"XLS文件 {filename} 转换失败")
+
+                elif file_ext in EXCEL_FILE_EXTENSIONS:
+                    if convert_excel_file(
+                        file_path, output_folder, self.conversion_type,
+                        lambda msg: self.log_message.emit(msg),
+                        lambda: self._is_cancelled,
+                        keep_original_name=keep_name,
+                        force_encoding=self.force_encoding
+                    ):
+                        success_count += 1
 
                 elif file_ext == '.txt':
                     if convert_txt_file(
@@ -861,7 +958,7 @@ class ModernUI(QMainWindow):
         batch_type_options = [
             ("DOC", ['.doc']), ("DOCX", ['.docx']), ("TXT", ['.txt']), ("MD", ['.md']),
             ("SRT", ['.srt']), ("ASS/SSA", ['.ass', '.ssa']), ("LRC", ['.lrc']),
-            ("EPUB", ['.epub']), ("PDF", ['.pdf']),
+            ("EPUB", ['.epub']), ("PDF", ['.pdf']), ("Excel/CSV", list(EXCEL_FILE_EXTENSIONS)),
         ]
         self.batch_type_checkboxes = {}
         for display, exts in batch_type_options:
@@ -1606,11 +1703,12 @@ class ModernUI(QMainWindow):
         elif choice == QMessageBox.StandardButton.No:  # 文件
             paths, _ = QFileDialog.getOpenFileNames(
                 self, "选择文件", "",
-                "所有支持的文件 (*.doc *.docx *.txt *.md *.srt *.ass *.ssa *.lrc *.epub *.pdf);;"
+                "所有支持的文件 (*.doc *.docx *.txt *.md *.srt *.ass *.ssa *.lrc *.epub *.pdf *.xls *.xlsx *.xlsm *.xltx *.xltm *.csv);;"
                 "文本文件 (*.txt);;"
                 "Markdown 文件 (*.md);;"
                 "字幕文件 (*.srt *.ass *.ssa *.lrc);;"
                 "Word 文档 (*.doc *.docx);;"
+                "Excel/CSV 文件 (*.xls *.xlsx *.xlsm *.xltx *.xltm *.csv);;"
                 "EPUB 电子书 (*.epub);;"
                 "PDF 文件 (*.pdf);;"
                 "所有文件 (*)"
@@ -1670,9 +1768,11 @@ class ModernUI(QMainWindow):
             dst_dir = os.path.normcase(os.path.abspath(target_folder))
             prefix = "" if (folder_mode and self.keep_original_name_cb.isChecked()
                             and src_dir != dst_dir) else "convert_"
-            # DOC 先转为 DOCX 再转换，输出为 convert_a.doc.docx（追加扩展名），
-            # 避免与同文件夹 a.docx 的输出 convert_a.docx 互相覆盖
-            output_name = f"{prefix}{basename}.docx" if ext == '.doc' else f"{prefix}{basename}"
+            # DOC/XLS 先转为 OOXML 格式，输出时追加新扩展名，避免覆盖同名源格式转换结果
+            if ext in ('.doc', '.xls'):
+                output_name = f"{prefix}{basename}{'.docx' if ext == '.doc' else '.xlsm'}"
+            else:
+                output_name = f"{prefix}{basename}"
             output_file = os.path.join(target_folder, output_name)
             if os.path.exists(output_file) and output_file not in conflicts:
                 conflicts.append(output_file)
