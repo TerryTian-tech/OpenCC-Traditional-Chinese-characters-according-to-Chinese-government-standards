@@ -13,6 +13,7 @@ from PySide6.QtGui import QIcon, QColor, QPalette, QKeySequence, QAction, QShort
 from constants import VERSION
 from updater import UpdateChecker
 from text_converter import convert_txt_file, convert_srt_file, convert_ass_file, convert_lrc_file
+from html_converter import convert_html_file, HTML_FILE_EXTENSIONS
 from doc_converter import convert_docx_file
 from excel_converter import convert_excel_file, EXCEL_FILE_EXTENSIONS
 from epub_converter import convert_epub_file
@@ -32,7 +33,7 @@ CONVERSION_TYPES = {
 }
 
 # 支持转换的文件扩展名（文件夹模式下递归处理这些扩展名的文件，含子文件夹）
-SUPPORTED_FILE_EXTENSIONS = ['.docx', '.txt', '.md', '.srt', '.ass', '.ssa', '.lrc', '.epub', '.pdf'] + list(EXCEL_FILE_EXTENSIONS)
+SUPPORTED_FILE_EXTENSIONS = ['.docx', '.txt', '.md', '.srt', '.ass', '.ssa', '.lrc', '.epub', '.pdf'] + list(EXCEL_FILE_EXTENSIONS) + list(HTML_FILE_EXTENSIONS)
 
 
 def collect_supported_files(input_path, exclude_path=None, extensions=None):
@@ -183,6 +184,15 @@ class ConversionWorker(QThread):
                     ):
                         success_count += 1
 
+                elif file_ext in HTML_FILE_EXTENSIONS:
+                    if convert_html_file(
+                        file_path, self.output_folder, self.conversion_type,
+                        lambda msg: self.log_message.emit(msg),
+                        lambda: self._is_cancelled,
+                        self.force_encoding
+                    ):
+                        success_count += 1
+
                 elif file_ext == '.txt':
                     if convert_txt_file(
                         file_path, self.output_folder, self.conversion_type,
@@ -289,6 +299,17 @@ class ConversionWorker(QThread):
                     self.progress_updated.emit(100, "转换完成!")
                     return True
                 return False
+            elif file_ext in HTML_FILE_EXTENSIONS:
+                result = convert_html_file(
+                    self.input_path, self.output_folder, self.conversion_type,
+                    lambda msg: self.log_message.emit(msg),
+                    lambda: self._is_cancelled,
+                    self.force_encoding
+                )
+                if result:
+                    self.progress_updated.emit(100, "转换完成!")
+                    return True
+                return False
             elif file_ext == '.txt':
                 result = convert_txt_file(
                     self.input_path, self.output_folder, self.conversion_type,
@@ -374,7 +395,7 @@ class ConversionWorker(QThread):
                 else:
                     return False
             else:
-                self.log_message.emit("错误：不支持的文件格式，仅支持docx、txt、md、srt、ass、ssa、lrc、epub、pdf、xlsx、xlsm、xltx、xltm、csv文件")
+                self.log_message.emit("错误：不支持的文件格式，仅支持docx、txt、md、srt、ass、ssa、lrc、html、htm、epub、pdf、xlsx、xlsm、xltx、xltm、csv文件")
                 return False
 
         # 处理文件夹
@@ -393,7 +414,7 @@ class ConversionWorker(QThread):
                     exts_display = '、'.join(e.lstrip('.') for e in self.folder_extensions)
                     self.log_message.emit(f"在指定文件夹（含子文件夹）中未找到指定类型的文件（{exts_display}）")
                 else:
-                    self.log_message.emit("在指定文件夹（含子文件夹）中未找到支持的docx、txt、md、srt、ass、ssa、lrc、epub、pdf、xlsx、xlsm、xltx、xltm、csv文件")
+                    self.log_message.emit("在指定文件夹（含子文件夹）中未找到支持的docx、txt、md、srt、ass、ssa、lrc、html、htm、epub、pdf、xlsx、xlsm、xltx、xltm、csv文件")
                 return False
 
             self.log_message.emit(f"找到 {len(supported_files)} 个文件待处理")
@@ -440,6 +461,16 @@ class ConversionWorker(QThread):
                         lambda: self._is_cancelled,
                         keep_original_name=keep_name,
                         force_encoding=self.force_encoding
+                    ):
+                        success_count += 1
+
+                elif file_ext in HTML_FILE_EXTENSIONS:
+                    if convert_html_file(
+                        file_path, output_folder, self.conversion_type,
+                        lambda msg: self.log_message.emit(msg),
+                        lambda: self._is_cancelled,
+                        force_encoding=self.force_encoding,
+                        keep_original_name=keep_name
                     ):
                         success_count += 1
 
@@ -782,7 +813,7 @@ class ModernUI(QMainWindow):
         # 复选框显示名 -> 对应扩展名列表（ASS/SSA 共用一个选项）
         batch_type_options = [
             ("DOCX", ['.docx']), ("TXT", ['.txt']), ("MD", ['.md']), ("SRT", ['.srt']),
-            ("ASS/SSA", ['.ass', '.ssa']), ("LRC", ['.lrc']), ("EPUB", ['.epub']), ("PDF", ['.pdf']),
+            ("ASS/SSA", ['.ass', '.ssa']), ("LRC", ['.lrc']), ("HTML", list(HTML_FILE_EXTENSIONS)), ("EPUB", ['.epub']), ("PDF", ['.pdf']),
             ("Excel/CSV", list(EXCEL_FILE_EXTENSIONS)),
         ]
         self.batch_type_checkboxes = {}
@@ -1528,9 +1559,10 @@ class ModernUI(QMainWindow):
         elif choice == QMessageBox.StandardButton.No:  # 文件
             paths, _ = QFileDialog.getOpenFileNames(
                 self, "选择文件", "",
-                "所有支持的文件 (*.docx *.txt *.md *.srt *.ass *.ssa *.lrc *.epub *.pdf *.xlsx *.xlsm *.xltx *.xltm *.csv);;"
+                "所有支持的文件 (*.docx *.txt *.md *.html *.htm *.srt *.ass *.ssa *.lrc *.epub *.pdf *.xlsx *.xlsm *.xltx *.xltm *.csv);;"
                 "文本文件 (*.txt);;"
                 "Markdown 文件 (*.md);;"
+                "HTML 文件 (*.html *.htm);;"
                 "字幕文件 (*.srt *.ass *.ssa *.lrc);;"
                 "Word 文档 (*.docx);;"
                 "Excel/CSV 文件 (*.xlsx *.xlsm *.xltx *.xltm *.csv);;"
