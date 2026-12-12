@@ -16,11 +16,21 @@ EXCEL_FILE_EXTENSIONS = ('.xls', '.xlsx', '.xlsm', '.xltx', '.xltm', '.csv')
 
 _SPREADSHEET_NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
 _THREADED_COMMENTS_NS = 'http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments'
-_NS = {'x': _SPREADSHEET_NS, 'tc': _THREADED_COMMENTS_NS}
+_X14_NS = 'http://schemas.microsoft.com/office/spreadsheetml/2009/9/main'
+_XM_NS = 'http://schemas.microsoft.com/office/excel/2006/main'
+_NS = {'x': _SPREADSHEET_NS, 'tc': _THREADED_COMMENTS_NS, 'x14': _X14_NS, 'xm': _XM_NS}
 _XML_SPACE = '{http://www.w3.org/XML/1998/namespace}space'
 _WORKSHEET_RE = re.compile(r'xl/worksheets/sheet[^/]*\.xml$')
 _COMMENTS_RE = re.compile(r'xl/comments(?:[^/]*|/[^/]+)\.xml$')
 _STANDALONE_RE = re.compile(br'standalone\s*=\s*([\"\'])(yes|no)\1', re.IGNORECASE)
+_THREADED_COMMENTS_RE = re.compile(r'xl/threadedComments/[^/]+\.xml$', re.IGNORECASE)
+_BOM_ENCODINGS = (
+    (codecs.BOM_UTF32_LE, 'utf-32-le'),
+    (codecs.BOM_UTF32_BE, 'utf-32-be'),
+    (codecs.BOM_UTF8, 'utf-8-sig'),
+    (codecs.BOM_UTF16_LE, 'utf-16-le'),
+    (codecs.BOM_UTF16_BE, 'utf-16-be'),
+)
 
 
 def convert_xls_to_xlsm(input_path, output_folder, log_callback=None, is_cancelled_callback=None):
@@ -45,7 +55,7 @@ def convert_xls_to_xlsm(input_path, output_folder, log_callback=None, is_cancell
         for prog_id, application_name in (('Excel.Application', 'Microsoft Excel'),
                                           ('ket.Application', 'WPS Office')):
             try:
-                excel_app = win32.gencache.EnsureDispatch(prog_id)
+                excel_app = win32.DispatchEx(prog_id)
                 log(f'使用{application_name}打开 XLS 文件')
                 break
             except Exception as error:
@@ -93,18 +103,21 @@ def convert_xls_to_xlsm(input_path, output_folder, log_callback=None, is_cancell
 
 def _decode_csv(raw, force_encoding=None):
     if force_encoding:
-        if force_encoding.lower() in ('utf-8', 'utf8') and raw.startswith(codecs.BOM_UTF8):
-            return raw.decode('utf-8-sig'), 'utf-8-sig'
-        return raw.decode(force_encoding), force_encoding
+        normalized = force_encoding.lower().replace('_', '-')
+        if normalized == 'utf8':
+            normalized = 'utf-8'
+        for bom, encoding in _BOM_ENCODINGS:
+            if raw.startswith(bom):
+                base_encoding = encoding.rsplit('-', 1)[0]
+                if normalized in (encoding, base_encoding):
+                    return raw[len(bom):].decode(encoding), encoding
+                break
+        text = raw.decode(force_encoding)
+        if text.startswith('\ufeff'):
+            text = text[1:]
+        return text, force_encoding
 
-    bom_encodings = (
-        (codecs.BOM_UTF32_LE, 'utf-32-le'),
-        (codecs.BOM_UTF32_BE, 'utf-32-be'),
-        (codecs.BOM_UTF8, 'utf-8-sig'),
-        (codecs.BOM_UTF16_LE, 'utf-16-le'),
-        (codecs.BOM_UTF16_BE, 'utf-16-be'),
-    )
-    for bom, encoding in bom_encodings:
+    for bom, encoding in _BOM_ENCODINGS:
         if raw.startswith(bom):
             return raw[len(bom):].decode(encoding), encoding
 
@@ -143,9 +156,23 @@ def _encode_csv(text, encoding):
 
 def _detect_csv_delimiter(text):
     try:
-        return csv.Sniffer().sniff(text[:65536], delimiters=',;\t|').delimiter
+        delimiter = csv.Sniffer().sniff(text[:65536], delimiters=',;\t|').delimiter
     except csv.Error:
         return ','
+
+    in_quotes = False
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == '"':
+            if in_quotes and index + 1 < len(text) and text[index + 1] == '"':
+                index += 2
+                continue
+            in_quotes = not in_quotes
+        elif char == delimiter and not in_quotes:
+            return delimiter
+        index += 1
+    return ','
 
 
 class ExcelConverter:
@@ -163,14 +190,8 @@ class ExcelConverter:
             raise InterruptedError
 
     def _split_converted(self, texts, full_text, converted):
-        if len(full_text) == len(converted):
-            parts = []
-            position = 0
-            for text in texts:
-                next_position = position + len(text)
-                parts.append(converted[position:next_position])
-                position = next_position
-            return parts
+        if len(texts) == 1:
+            return [converted]
 
         # 前缀边界必须单调钳制，避免长短映射造成文本丢失或重复。
         bounds = [0]
@@ -201,6 +222,77 @@ class ExcelConverter:
                 node.set(_XML_SPACE, 'preserve')
         return 1
 
+    def _convert_formula_literals(self, text):
+        if not text or '"' not in text:
+            return text
+
+        output = []
+        cursor = index = 0
+        while index < len(text):
+            if text[index] != '"':
+                index += 1
+                continue
+
+            output.append(text[cursor:index])
+            start = index
+            index += 1
+            closed = False
+            while index < len(text):
+                if text[index] == '"':
+                    if index + 1 < len(text) and text[index + 1] == '"':
+                        index += 2
+                        continue
+                    index += 1
+                    closed = True
+                    break
+                index += 1
+            if not closed:
+                output.append(text[start:])
+                return ''.join(output)
+
+            output.append(self.cc.convert(text[start:index]))
+            cursor = index
+
+        output.append(text[cursor:])
+        return ''.join(output)
+
+    def _convert_worksheet_rules(self, root):
+        changes = {'validation': 0, 'conditional': 0}
+        validations = root.xpath(
+            './/x:dataValidation[@type="list"]/x:formula1 | '
+            './/x14:dataValidation[@type="list"]/x14:formula1/xm:f',
+            namespaces=_NS)
+        for index, formula in enumerate(validations, 1):
+            if index % 100 == 0:
+                self._check_cancelled()
+            original = formula.text or ''
+            converted = self._convert_formula_literals(original)
+            if converted != original:
+                formula.text = converted
+                changes['validation'] += 1
+
+        rules = root.xpath('.//x:cfRule | .//x14:cfRule', namespaces=_NS)
+        for index, rule in enumerate(rules, 1):
+            if index % 100 == 0:
+                self._check_cancelled()
+            changed = False
+            original = rule.get('text')
+            if original:
+                converted = self.cc.convert(original)
+                if converted != original:
+                    rule.set('text', converted)
+                    changed = True
+
+            for formula in rule.xpath('./x:formula | ./xm:f', namespaces=_NS):
+                original = formula.text or ''
+                converted = self._convert_formula_literals(original)
+                if converted != original:
+                    formula.text = converted
+                    changed = True
+            if changed:
+                changes['conditional'] += 1
+        return changes
+
     def _convert_xml(self, raw, entry_name):
         parser = etree.XMLParser(resolve_entities=False, no_network=True, remove_blank_text=False)
         root = etree.fromstring(raw, parser)
@@ -228,14 +320,18 @@ class ExcelConverter:
                 self._check_cancelled()
             changed += self._convert_nodes(container.xpath(xpath, namespaces=_NS))
 
+        changes = {category: changed}
+        if category == 'inline':
+            changes.update(self._convert_worksheet_rules(root))
+
         declaration = raw.lstrip().startswith(b'<?xml')
-        standalone_match = _STANDALONE_RE.search(raw[:256])
+        standalone_match = _STANDALONE_RE.search(raw[:256]) if declaration else None
         standalone = None
         if standalone_match:
             standalone = standalone_match.group(2).lower() == b'yes'
         data = etree.tostring(root, encoding='UTF-8', xml_declaration=declaration,
                               standalone=standalone, pretty_print=False)
-        return data, category, changed
+        return data, changes
 
     @staticmethod
     def _target_category(entry_name):
@@ -243,15 +339,17 @@ class ExcelConverter:
             return True
         if _COMMENTS_RE.fullmatch(entry_name):
             return True
-        return entry_name.startswith('xl/threadedComments/') and entry_name.endswith('.xml')
+        return _THREADED_COMMENTS_RE.fullmatch(entry_name) is not None
 
     def _convert_csv_field(self, raw):
         prefix = suffix = ''
         content = raw
-        if len(raw) >= 2 and raw.startswith('"') and raw.endswith('"'):
-            prefix = suffix = '"'
-            content = raw[1:-1]
-        if content.lstrip().startswith(('=', '+', '-', '@')):
+        quoted = re.fullmatch(r'(\s*)"(.*)"(\s*)', raw, flags=re.DOTALL)
+        if quoted:
+            prefix = quoted.group(1) + '"'
+            content = quoted.group(2)
+            suffix = '"' + quoted.group(3)
+        if content.lstrip().startswith('='):
             return raw, False, True
         converted = self.cc.convert(content)
         return prefix + converted + suffix, converted != content, False
@@ -283,7 +381,7 @@ class ExcelConverter:
                         index += 2
                         continue
                     in_quotes = False
-            elif char == '"' and index == field_start:
+            elif char == '"' and not text[field_start:index].strip():
                 in_quotes = True
             elif char == delimiter:
                 append_field(index)
@@ -303,9 +401,9 @@ class ExcelConverter:
                 continue
             index += 1
 
-        if field_start < len(text):
+        if field_start < len(text) or (field_start > 0 and text[field_start - 1] == delimiter):
             append_field(len(text))
-        self.log(f'CSV 转换完成：{changed} 个字段发生转换，保留 {skipped_formulas} 个公式样式字段')
+        self.log(f'CSV 转换完成：{changed} 个字段发生转换，保留 {skipped_formulas} 个公式字段')
         return ''.join(output)
 
     def convert_csv_file(self, input_path, output_path, force_encoding=None):
@@ -337,7 +435,7 @@ class ExcelConverter:
         return output_path
 
     def convert_file(self, input_path, output_path):
-        stats = {'shared': 0, 'inline': 0, 'comments': 0}
+        stats = {'shared': 0, 'inline': 0, 'comments': 0, 'validation': 0, 'conditional': 0}
         output_dir = os.path.dirname(os.path.abspath(output_path))
         fd, temp_path = tempfile.mkstemp(prefix='.excel_convert_', dir=output_dir)
         os.close(fd)
@@ -352,8 +450,9 @@ class ExcelConverter:
                     self._check_cancelled()
                     data = source.read(info)
                     if self._target_category(info.filename):
-                        data, category, changed = self._convert_xml(data, info.filename)
-                        stats[category] += changed
+                        data, changes = self._convert_xml(data, info.filename)
+                        for category, changed in changes.items():
+                            stats[category] += changed
                     target.writestr(info, data)
 
             self._check_cancelled()
@@ -363,8 +462,10 @@ class ExcelConverter:
             if temp_path and os.path.exists(temp_path):
                 os.remove(temp_path)
 
-        self.log('Excel 文本转换完成：共享文本 {} 项、内联单元格 {} 项、批注 {} 项'.format(
-            stats['shared'], stats['inline'], stats['comments']))
+        self.log('Excel 文本转换完成：共享文本 {} 项、内联单元格 {} 项、批注 {} 项、'
+                 '数据验证 {} 项、条件格式 {} 项'.format(
+                     stats['shared'], stats['inline'], stats['comments'],
+                     stats['validation'], stats['conditional']))
         return output_path
 
 
@@ -381,6 +482,9 @@ def convert_excel_file(input_path, output_folder, conversion_type, log_callback=
         return False
     if extension not in EXCEL_FILE_EXTENSIONS:
         log('错误：Excel/CSV 转换仅支持 xlsx、xlsm、xltx、xltm、csv；旧版 xls 请先另存为 xlsx')
+        return False
+    if extension == '.xls':
+        log('错误：旧版 .xls 请先调用 convert_xls_to_xlsm 转换为 .xlsm')
         return False
     if extension != '.csv' and not zipfile.is_zipfile(input_path):
         log('错误：不是有效的 OOXML Excel 文件，文件可能损坏、加密或实际为旧版 xls 格式')
@@ -407,9 +511,6 @@ def convert_excel_file(input_path, output_folder, conversion_type, log_callback=
         return result
     except InterruptedError:
         log('Excel/CSV 转换已取消')
-        return False
-    except (OSError, ValueError, zipfile.BadZipFile, etree.XMLSyntaxError) as error:
-        log(f'处理 Excel/CSV 文件 {input_path} 时出错: {error}')
         return False
     except Exception as error:
         log(f'处理 Excel/CSV 文件 {input_path} 时出错: {error}')
