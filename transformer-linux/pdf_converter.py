@@ -1320,19 +1320,24 @@ def _rotate_image_bytes(data: bytes, rotation: int) -> bytes:
         return data
 
 
-def _draw_images(page_builder, doc: PdfDocument, page_index: int,
-                 transform: Callable[[float, float], Tuple[float, float]],
-                 rotation: int, log: Callable[[str], None]) -> int:
+def _page_image_pairs(doc: PdfDocument, page_index: int,
+                      log: Callable[[str], None]) -> list:
     """
-    将页面上的图片按原位置嵌入新文档。
+    取出页面上的图片，返回 [(位置元数据, 图像数据), ...]。
     extract_images 提供位置（bbox 为 x,y,w,h），extract_image_bytes 提供图像
     字节，两者按内容流顺序一一对应；数量不一致时按像素尺寸配对兜底。
     """
     metas = doc.extract_images(page_index) or []
     blobs = doc.extract_image_bytes(page_index) or []
+    return _match_images_to_blobs(metas, blobs, page_index, log)
 
+
+def _draw_images(page_builder, image_pairs: list,
+                 transform: Callable[[float, float], Tuple[float, float]],
+                 rotation: int) -> int:
+    """将页面上的图片按原位置嵌入新文档"""
     drawn = 0
-    for meta, blob in _match_images_to_blobs(metas, blobs, page_index, log):
+    for meta, blob in image_pairs:
         bbox = meta.get('bbox')
         data = blob.get('data') if isinstance(blob, dict) else blob
         if not bbox or not data:
@@ -1367,6 +1372,110 @@ def _rasterize_page_png(doc: PdfDocument, page_index: int, dpi: int = 150) -> Op
         return buf.getvalue()
     except Exception:
         return None
+
+
+def _color_gap(a, b) -> int:
+    return max(abs(a[0] - b[0]), abs(a[1] - b[1]), abs(a[2] - b[2]))
+
+
+def _image_thumbnail(meta: dict, blob) -> Optional[Image.Image]:
+    """图片的小尺寸 RGB 副本，用于取样比对；非正放（旋转/翻转）的图片返回 None"""
+    matrix = meta.get('matrix')
+    if matrix and (abs(matrix[1]) > 1e-6 or abs(matrix[2]) > 1e-6
+                   or matrix[0] <= 0 or matrix[3] <= 0):
+        return None
+    data = blob.get('data') if isinstance(blob, dict) else blob
+    if not data:
+        return None
+    try:
+        im = Image.open(io.BytesIO(data)).convert("RGB")
+        im.thumbnail((128, 128))
+        return im
+    except Exception:
+        return None
+
+
+_ORDER_SAMPLE_GRID = 8      # 每个重叠区域取样 8×8 个点
+_ORDER_COLOR_GAP = 48       # 图片像素与填充色相差不到此值的取样点无法区分先后，不计票
+
+
+def _rects_under_images(doc: PdfDocument, page_index: int, rects: list,
+                        image_pairs: list,
+                        transform: Callable[[float, float], Tuple[float, float]],
+                        out_w: float, out_h: float) -> set:
+    """
+    返回应画在图片下层的填充矩形（rects 的下标集合）。
+
+    提取接口分别给出图片与矩形，没有两者之间的叠放顺序。固定“先图片后矩形”
+    时，页面底色、图片衬底这类压在图片下面的色块会反过来盖住图片。这里
+    对照原页面的渲染结果判断：在矩形与图片的重叠区域取样，看到的若是图片
+    内容，说明该矩形在图片下面。无法判断（渲染失败、图片与填充色同色等）
+    时不返回该矩形，调用方沿用“矩形在图片之上”的顺序。
+    """
+    overlaps = []  # (矩形下标, 填充色, 重叠框, 图片序号)
+    for rect_index, rect in enumerate(rects):
+        fill = rect.get('fill_color')
+        if fill is None:
+            continue
+        x, y, w, h = rect.get('bbox', (0.0, 0.0, 0.0, 0.0))
+        rx0, rx1 = min(x, x + w), max(x, x + w)
+        ry0, ry1 = min(y, y + h), max(y, y + h)
+        for image_index, (meta, _blob) in enumerate(image_pairs):
+            bbox = meta.get('bbox')
+            if not bbox:
+                continue
+            ix, iy, iw, ih = bbox
+            if iw <= 0 or ih <= 0:
+                continue
+            x0, y0 = max(rx0, ix), max(ry0, iy)
+            x1, y1 = min(rx1, ix + iw), min(ry1, iy + ih)
+            if x1 - x0 > 1.0 and y1 - y0 > 1.0:
+                fill_px = tuple(int(round(c * 255)) for c in fill[:3])
+                overlaps.append((rect_index, fill_px, (x0, y0, x1, y1), image_index))
+    if not overlaps:
+        return set()
+
+    try:
+        png = _rasterize_page_png(doc, page_index, dpi=72)
+        if not png:
+            return set()
+        page_im = Image.open(io.BytesIO(png)).convert("RGB")
+        # 72dpi 下 1 像素 = 1pt；尺寸对不上说明渲染范围不是输出页所依据的
+        # 裁剪框，取样位置不可信
+        if abs(page_im.width - out_w) > 2 or abs(page_im.height - out_h) > 2:
+            return set()
+        sx, sy = page_im.width / out_w, page_im.height / out_h
+
+        thumbs = {}
+        votes = {}
+        grid = _ORDER_SAMPLE_GRID
+        for rect_index, fill_px, (x0, y0, x1, y1), image_index in overlaps:
+            meta, blob = image_pairs[image_index]
+            if image_index not in thumbs:
+                thumbs[image_index] = _image_thumbnail(meta, blob)
+            thumb = thumbs[image_index]
+            if thumb is None:
+                continue
+            ix, iy, iw, ih = meta['bbox']
+            for a in range(grid):
+                for b in range(grid):
+                    x = x0 + (x1 - x0) * (a + 0.5) / grid
+                    y = y0 + (y1 - y0) * (b + 0.5) / grid
+                    # 图片首行在上，PDF 坐标 y 向上
+                    image_px = thumb.getpixel((
+                        min(int((x - ix) / iw * thumb.width), thumb.width - 1),
+                        min(int((1.0 - (y - iy) / ih) * thumb.height), thumb.height - 1)))
+                    if _color_gap(image_px, fill_px) < _ORDER_COLOR_GAP:
+                        continue
+                    px, py = transform(x, y)
+                    seen = page_im.getpixel((
+                        min(max(int(px * sx), 0), page_im.width - 1),
+                        min(max(int((out_h - py) * sy), 0), page_im.height - 1)))
+                    shows_image = _color_gap(seen, image_px) < _color_gap(seen, fill_px)
+                    votes[rect_index] = votes.get(rect_index, 0) + (1 if shows_image else -1)
+        return {rect_index for rect_index, vote in votes.items() if vote > 0}
+    except Exception:
+        return set()
 
 
 # ---------------------------------------------------------------------------
@@ -1609,16 +1718,37 @@ def convert_pdf_file(
                 builder = page_builder.done()
                 continue
 
-            # --- 图片（先画，位于文字下层） ---
+            # --- 图片与矢量图形（位于文字下层） ---
+            # 压在图片下面的填充矩形（页面底色、图片衬底）先画，再画图片，
+            # 最后画线条与其余矩形
             try:
-                _draw_images(page_builder, doc, page_index, transform, rotation, log)
+                rects = doc.extract_rects(page_index) or []
+            except Exception as e:
+                rects = []
+                log(f"  ⚠ 第{page_index + 1}页矢量图形保留失败: {e}")
+            try:
+                image_pairs = _page_image_pairs(doc, page_index, log)
+            except Exception as e:
+                image_pairs = []
+                log(f"  ⚠ 第{page_index + 1}页图片保留失败: {e}")
+            under = _rects_under_images(doc, page_index, rects, image_pairs,
+                                        transform, out_w, out_h)
+
+            try:
+                _draw_rects(page_builder,
+                            [r for i, r in enumerate(rects) if i in under], transform)
+            except Exception as e:
+                log(f"  ⚠ 第{page_index + 1}页矢量图形保留失败: {e}")
+
+            try:
+                _draw_images(page_builder, image_pairs, transform, rotation)
             except Exception as e:
                 log(f"  ⚠ 第{page_index + 1}页图片保留失败: {e}")
 
-            # --- 矢量线条与矩形 ---
             try:
                 _draw_lines(page_builder, doc.extract_lines(page_index) or [], transform)
-                _draw_rects(page_builder, doc.extract_rects(page_index) or [], transform)
+                _draw_rects(page_builder,
+                            [r for i, r in enumerate(rects) if i not in under], transform)
             except Exception as e:
                 log(f"  ⚠ 第{page_index + 1}页矢量图形保留失败: {e}")
 

@@ -208,7 +208,14 @@ def _convert_html(source, cc, is_cancelled_callback=None):
         original = html.unescape(source[start:end])
         converted = cc.convert(original)
         if converted != original:
-            replacements.append((start, end, html.escape(converted, quote=True)))
+            replacement = html.escape(converted, quote=True)
+            quoted = (0 < start and end < len(source)
+                      and source[start - 1] in '"\'' and source[end] == source[start - 1])
+            if not quoted:
+                # 无引号属性值解码后可能含空白、= 等字符，原样写回会截断属性值，
+                # 余下部分被解析成新的属性；补上引号
+                replacement = '"' + replacement + '"'
+            replacements.append((start, end, replacement))
 
     check_cancelled()
     parts = []

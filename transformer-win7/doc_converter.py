@@ -7,6 +7,9 @@ import win32com.client as win32
 import pythoncom
 
 from docx import Document
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from docx.text.run import Run
 from opencc import OpenCC
 from docx.shared import Pt, RGBColor
 
@@ -69,6 +72,12 @@ def convert_doc_to_docx(input_path, output_folder, log_callback=None, is_cancell
             word_app.DisplayAlerts = 0
         except Exception:
             pass
+        try:
+            # 经 COM 打开文档时宏安全级别默认为“低”（与界面里的宏设置无关），
+            # 打开前强制禁用宏：3 = msoAutomationSecurityForceDisable
+            word_app.AutomationSecurity = 3
+        except Exception as sec_error:
+            log(f"警告：未能在打开前禁用宏（{sec_error}），请勿转换来源不可信的DOC文件")
 
         try:
             # 检查是否已取消（Quit 统一由 finally 处理）
@@ -494,44 +503,85 @@ class DocxTraditionalSimplifiedConverter:
           再根据字符位置索引将转换结果精准分配回各个 run，从而既保留
           完整的上下文语义，又完全不触碰 run 的格式属性。
         preserve_format=False 时，同样逐 run 处理以保护脚注引用等结构元素，
-          将全部文本集中到第一个有文字的 run 中（丢失 run 级格式），
-          跳过空文本 run 以避免 clear_content() 销毁脚注引用。
+          将文本集中到第一个有文字的 run 中（丢失 run 级格式）。
         """
-        if not paragraph.text.strip():
+        runs = self._paragraph_runs(paragraph)
+        if not any((run.text or '').strip() for run in runs):
             return
 
         if self.preserve_format:
-            if paragraph.runs:
-                self._convert_paragraph_with_context(paragraph)
-            else:
-                # 极少见的无 run 情况（如段落仅含超链接等非 run 子元素）
-                paragraph.text = self.convert_text(paragraph.text)
+            self._convert_paragraph_with_context(runs)
         else:
-            if paragraph.text.strip():
-                # 检查是否已取消
-                if self.is_cancelled_callback and self.is_cancelled_callback():
-                    return
-                self._convert_paragraph_simple(paragraph)
+            self._convert_paragraph_simple(runs)
 
-    def _convert_paragraph_simple(self, paragraph):
+    @staticmethod
+    def _paragraph_runs(paragraph):
+        """
+        段落内的全部 run（按文档顺序），包括超链接、修订插入、内容控件、域等
+        行内容器里的 run。paragraph.runs 只返回段落的直接子 run，容器里的
+        文字会被漏转；paragraph.text = ... 则会把容器连同超链接一起删掉。
+
+        不含两类 run：本段图形里文本框的 run（属于文本框自己的段落，另行
+        处理）；拼音指南的注音文字（w:rt，不是正文，也不应混进上下文）。
+        """
+        p = paragraph._p
+        runs = []
+        for r in p.iter(qn('w:r')):
+            owner = r.getparent()
+            in_ruby_text = False
+            while owner is not None and owner.tag != qn('w:p'):
+                if owner.tag == qn('w:rt'):
+                    in_ruby_text = True
+                owner = owner.getparent()
+            if owner is p and not in_ruby_text:
+                runs.append(Run(r, paragraph))
+        return runs
+
+    @staticmethod
+    def _set_run_text(run, text):
+        """
+        只改写 run 内的文本类节点。
+        run.text = ... 会先清空 run 的全部内容，同一 run 里的图片、分页符、
+        脚注引用等非文本节点会被一并删除。
+        """
+        r = run._r
+        # 与 python-docx 计算 run.text 时取的节点一致；分页符/分栏符的文本
+        # 为空串，不算文本节点
+        nodes = [n for n in r.xpath('w:br | w:cr | w:noBreakHyphen | w:ptab | w:t | w:tab')
+                 if str(n)]
+        if sum(len(str(n)) for n in nodes) == len(text):
+            # 等长：逐个文本节点原位改写，文字与图片等节点的相对位置不变
+            pos = 0
+            for n in nodes:
+                size = len(str(n))
+                if n.tag == qn('w:t'):
+                    n.text = text[pos:pos + size]
+                pos += size
+            return
+        # 不等长：新文本整体放到第一个文本节点处，再移除旧文本节点
+        scratch = OxmlElement('w:r')
+        scratch.text = text
+        for child in list(scratch):
+            nodes[0].addprevious(child)
+        for n in nodes:
+            r.remove(n)
+
+    def _convert_paragraph_simple(self, runs):
         """
         不保留格式的段落转换。
 
         与 paragraph.text = ... 不同，此方法在 run 级别操作以保护脚注引用等结构元素：
         - 将段落的完整文本交给 OpenCC 转换（保证上下文语义）
-        - 把全部转换后文本写入第一个有文字内容的 run
+        - 把转换后文本写入第一个有文字内容的 run
         - 清空其余有文字的 run 的文本（不触碰空文本 run）
-        - 空文本 run（脚注引用 <w:footnoteReference>、制表符 <w:tab/>、
-          图片 <w:drawing/> 等）完全不被修改，结构元素得以保留
+        - 空文本 run（脚注引用 <w:footnoteReference>、图片 <w:drawing/> 等）
+          完全不被修改；有文字的 run 也只改写文本节点，同一 run 里的图片、
+          分页符等结构元素得以保留
+        - 超链接等行内容器里的文字留在容器内：只在“相邻且同属一个父节点”
+          的 run 之间集中文本，不跨容器搬动文字
 
         效果：run 级格式（粗体、斜体、字号等）丢失，但脚注/尾注引用完好。
         """
-        runs = paragraph.runs
-        if not runs:
-            # 极少见的无 run 情况，回退到整段替换
-            paragraph.text = self.convert_text(paragraph.text)
-            return
-
         # 检查是否已取消
         if self.is_cancelled_callback and self.is_cancelled_callback():
             return
@@ -555,38 +605,38 @@ class DocxTraditionalSimplifiedConverter:
         if converted_full == full_text:
             return
 
-        # 找到第一个有实际文本内容的 run
-        first_text_run_idx = None
-        for i, t in enumerate(texts):
-            if t.strip():
-                first_text_run_idx = i
-                break
+        bounds = self._run_bounds(texts, full_text, converted_full)
 
-        if first_text_run_idx is None:
-            # 所有 run 的文本都为空（只有结构元素），无需修改
-            return
-
-        # 将全部转换后的文本集中到第一个有文字的 run（格式以该 run 为准，其余 run 格式丢失）
-        runs[first_text_run_idx].text = converted_full
-
-        # 清空其余有文字的 run；跳过空文本 run（保护脚注引用、图片等结构元素）
+        # 有文字的 run 按“相邻且同属一个父节点”分组：段落直属的 run 被超链接
+        # 隔开时前后各成一组，每个超链接（或修订、内容控件等容器）自成一组
+        groups = []
         for i, run in enumerate(runs):
-            if i != first_text_run_idx and texts[i]:
-                run.text = ''
+            if not texts[i]:
+                continue
+            if groups and runs[groups[-1][-1]]._r.getparent() is run._r.getparent():
+                groups[-1].append(i)
+            else:
+                groups.append([i])
 
-    def _convert_paragraph_with_context(self, paragraph):
+        for group in groups:
+            # 组内文本集中到第一个有实际文字的 run（格式以该 run 为准，其余 run
+            # 格式丢失），其余 run 清空文本（run 内的图片、脚注引用等非文本节点保留）
+            target = next((i for i in group if texts[i].strip()), group[0])
+            self._set_run_text(runs[target],
+                               converted_full[bounds[group[0]]:bounds[group[-1] + 1]])
+            for i in group:
+                if i != target:
+                    self._set_run_text(runs[i], '')
+
+    def _convert_paragraph_with_context(self, runs):
         """
         整段转换 + 按位置切回：
         1. 拼接段落内所有 run 文本，得到完整段落文本
         2. 将完整文本交给 OpenCC 转换（拥有完整上下文）
         3. 由于中文繁简转换几乎都是 1:1 字符映射，转换前后长度一致，
            可按字符位置索引将转换结果精准分配回每个 run
-        4. 仅修改 run.text，完全不触碰 run 的格式属性（rPr）
+        4. 仅改写 run 内的文本节点，不触碰格式属性（rPr）及图片等非文本节点
         """
-        runs = paragraph.runs
-        if not runs:
-            return
-
         # 检查是否已取消
         if self.is_cancelled_callback and self.is_cancelled_callback():
             return
@@ -598,64 +648,49 @@ class DocxTraditionalSimplifiedConverter:
         if not any('\u4e00' <= c <= '\u9fff' for c in full_text):
             return
 
-        # 1) 计算每个 run 在完整文本中的起止位置（字符索引）
-        positions = []
-        offset = 0
-        for t in texts:
-            positions.append((offset, offset + len(t)))
-            offset += len(t)
-
-        # 2) 整段文本交给 OpenCC 转换（拥有完整上下文）
+        # 1) 整段文本交给 OpenCC 转换（拥有完整上下文）
         converted_full = self.convert_text(full_text)
 
         # 检查是否已取消
         if self.is_cancelled_callback and self.is_cancelled_callback():
             return
 
-        # 3) 按位置切分写回各 run（格式完全不动）
-        if len(converted_full) == len(full_text):
-            # 正常情况：长度一致，直接按位置切割
-            for i, run in enumerate(runs):
-                start, end = positions[i]
-                # 关键：跳过空文本的 run，避免 clear_content() 销毁
-                # 脚注引用、制表符、图片等特殊 run 的 text 为空但包含重要子元素
-                if start == end:
-                    continue
-                run.text = converted_full[start:end]
-        else:
-            # 降级：长度不一致（极其罕见，如某些特殊字符映射）
-            # 使用 difflib 逐字符对齐来兜底
-            self._convert_paragraph_fallback(runs, texts, positions,
-                                             converted_full, full_text)
+        # 2) 按各 run 的文字在译文中的起止位置切分写回（格式完全不动）
+        bounds = self._run_bounds(texts, full_text, converted_full)
+        for i, run in enumerate(runs):
+            if texts[i]:
+                self._set_run_text(run, converted_full[bounds[i]:bounds[i + 1]])
 
-    def _convert_paragraph_fallback(self, runs, texts, positions, converted_full, full_text):
+    def _run_bounds(self, texts, full_text, converted_full):
         """
-        降级方案：当转换前后文本长度不一致时（如 s2twp 的“内存”→“記憶體”、
-        自定义转换表的长短映射），用“前缀转换”确定每个 run 边界在译文中的
-        落点：对每个 run 的结束位置 p，len(convert(full[:p])) 即该边界的
-        译文位置——由 OpenCC 自身的分词决定，词内的字不会被错配到相邻
-        run，每个 run 拿到的正是“OpenCC 眼中属于自己的字”，run 级格式
-        与文字的对应关系最忠实（旧实现按 difflib 单字符映射，1:多映射会
-        丢中间字符、insert 会覆盖前字符映射、delete 会复制出重复字）。
+        各 run 的文字在译文中的起止位置：第 i 个 run 对应
+        converted_full[bounds[i]:bounds[i + 1]]。
+
+        转换前后等长时就是原文中的位置。
+
+        不等长时（如 s2twp 的“内存”→“記憶體”、自定义转换表的长短映射），
+        用“前缀转换”确定每个 run 边界在译文中的落点：对每个 run 的结束
+        位置 p，len(convert(full[:p])) 即该边界的译文位置——由 OpenCC 自身
+        的分词决定，词内的字不会被错配到相邻 run，每个 run 拿到的正是
+        “OpenCC 眼中属于自己的字”，run 级格式与文字的对应关系最忠实
+        （旧实现按 difflib 单字符映射，1:多映射会丢中间字符、insert 会
+        覆盖前字符映射、delete 会复制出重复字）。
 
         前缀长度理论上可能非单调（run 边界切在词中间、自定义词典长短
         映射），用钳制保证边界单调递增，最坏退化为按邻近边界对齐——
         不丢字、不重复，仅对应关系略偏。
         """
-        if not full_text:
-            return
-        bounds = [0]
-        for _s, e in positions:
-            q = len(self.convert_text(full_text[:e]))
-            bounds.append(min(max(q, bounds[-1]), len(converted_full)))
+        ends = []
+        for text in texts:
+            ends.append((ends[-1] if ends else 0) + len(text))
+        if len(converted_full) == len(full_text):
+            return [0] + ends
 
-        for i, run in enumerate(runs):
-            start, end = positions[i]
-            # 关键：跳过空文本的 run，避免 clear_content() 销毁脚注引用等子元素
-            # 脚注引用、制表符、图片等特殊 run 的 text 为空但包含重要子元素
-            if start == end:
-                continue
-            run.text = converted_full[bounds[i]:bounds[i + 1]]
+        bounds = [0]
+        for end in ends:
+            q = len(self.convert_text(full_text[:end]))
+            bounds.append(min(max(q, bounds[-1]), len(converted_full)))
+        return bounds
 
     def _convert_tables(self, tables):
         """转换表格内容"""

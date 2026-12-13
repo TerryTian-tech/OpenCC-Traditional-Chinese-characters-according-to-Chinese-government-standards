@@ -1,6 +1,7 @@
 import difflib
 import functools
 import io
+import itertools
 import os
 import re
 from typing import Callable, List, Optional, Tuple, Union
@@ -620,6 +621,9 @@ def _walk_layout(item, content: dict, transform) -> None:
     transform 为 None 时原样记录；为逆矩阵时把坐标变换回用户空间——
     旋转页的文字经逆变换后恢复水平方向，与未旋转页同一路径处理。
     旋转（非直立）字符与无法映射到 Unicode 的字符 (cid:xxx) 计数后跳过。
+
+    线段、矩形、图片按遍历顺序记入 content['paint']：未启用版面分析
+    （laparams=None）时遍历顺序即原页面的绘制顺序，重画时据此保持叠放关系。
     """
     import math
     if isinstance(item, LTChar):
@@ -668,20 +672,22 @@ def _walk_layout(item, content: dict, transform) -> None:
             corners = [apply_matrix_pt(transform, p) for p in corners]
         bbox = _norm_bbox(corners)
         if bbox[2] > bbox[0] and bbox[3] > bbox[1]:
-            content['images'].append({'name': item.name, 'bbox': bbox, 'item': item})
+            rec = {'name': item.name, 'bbox': bbox, 'item': item}
+            content['images'].append(rec)
+            content['paint'].append(('image', rec))
         return
     if isinstance(item, LTRect):
         corners = [(item.bbox[0], item.bbox[1]), (item.bbox[2], item.bbox[3])]
         if transform is not None:
             corners = [apply_matrix_pt(transform, p) for p in corners]
-        content['rects'].append({
+        content['paint'].append(('rect', {
             'bbox': _norm_bbox(corners),
             'stroke': bool(item.stroke),
             'fill': bool(item.fill),
             'width': float(item.linewidth or 0.0),
             'scolor': _color_to_rgb(item.stroking_color),
             'ncolor': _color_to_rgb(item.non_stroking_color),
-        })
+        }))
         return
     if isinstance(item, LTCurve):  # 含 LTLine；仅重画“直线段”路径
         if not item.stroke or len(item.pts) < 2:
@@ -695,8 +701,8 @@ def _walk_layout(item, content: dict, transform) -> None:
         if transform is not None:
             pts = [apply_matrix_pt(transform, p) for p in pts]
         for p, q in zip(pts, pts[1:]):
-            content['lines'].append((float(p[0]), float(p[1]),
-                                     float(q[0]), float(q[1]), width, color))
+            content['paint'].append(('line', (float(p[0]), float(p[1]),
+                                              float(q[0]), float(q[1]), width, color)))
         return
     if isinstance(item, LTContainer):
         for child in item:
@@ -704,7 +710,7 @@ def _walk_layout(item, content: dict, transform) -> None:
 
 
 def _empty_page_content() -> dict:
-    return {'chars': [], 'lines': [], 'rects': [], 'images': [],
+    return {'chars': [], 'images': [], 'paint': [],
             'char_total': 0, 'skipped_cid': 0, 'skipped_rotated': 0}
 
 
@@ -1530,12 +1536,12 @@ def _decode_image(rec: dict, pypdf_images_getter: Callable[[], dict]) -> Optiona
         return None
 
 
-def _draw_images(canvas, content: dict, pypdf_images_getter: Callable[[], dict],
+def _draw_images(canvas, images: list, pypdf_images_getter: Callable[[], dict],
                  ox: float, oy: float, page_no: int,
                  log: Callable[[str], None]) -> int:
-    """将页面上的图片按原位置嵌入新文档，返回成功绘制的数量"""
+    """将图片记录按原位置嵌入新文档，返回成功绘制的数量"""
     drawn = 0
-    for rec in content['images']:
+    for rec in images:
         reader = _decode_image(rec, pypdf_images_getter)
         if reader is None:
             log(f"  ⚠ 第{page_no}页图片 {rec['name']} 解码失败，未保留")
@@ -1884,7 +1890,6 @@ def convert_pdf_file(
 
             has_text = content['char_total'] > 0
 
-            # --- 图片（先画，位于文字下层）；扫描页以此保留原貌 ---
             _pypdf_page_images = []
 
             def _pypdf_images_lazy() -> dict:
@@ -1895,15 +1900,14 @@ def convert_pdf_file(
                         _pypdf_images_for_page(pypdf_reader, page_index))
                 return _pypdf_page_images[0]
 
-            drawn_images = 0
-            try:
-                drawn_images = _draw_images(canvas, content, _pypdf_images_lazy,
-                                            ox, oy, page_index + 1, log)
-            except Exception as e:
-                log(f"  ⚠ 第{page_index + 1}页图片保留失败: {e}")
-
             if not has_text:
                 # 无文本层的扫描页：图片即整页原貌；图片都解码失败时只能留白
+                drawn_images = 0
+                try:
+                    drawn_images = _draw_images(canvas, content['images'], _pypdf_images_lazy,
+                                                ox, oy, page_index + 1, log)
+                except Exception as e:
+                    log(f"  ⚠ 第{page_index + 1}页图片保留失败: {e}")
                 if drawn_images == 0 and content['images']:
                     log(f"  ⚠ 第{page_index + 1}页扫描图片解码失败，输出为空白页")
                 elif not content['images']:
@@ -1914,12 +1918,21 @@ def convert_pdf_file(
 
             text_pages += 1
 
-            # --- 矢量线条与矩形 ---
-            try:
-                _draw_lines(canvas, content['lines'], ox, oy)
-                _draw_rects(canvas, content['rects'], ox, oy)
-            except Exception as e:
-                log(f"  ⚠ 第{page_index + 1}页矢量图形保留失败: {e}")
+            # --- 图片与矢量图形（位于文字下层）：按原绘制顺序重画。固定“先图片
+            #     后矢量图形”时，压在图片下面的页面底色、衬底会反过来盖住图片 ---
+            for kind, group in itertools.groupby(content['paint'], key=lambda p: p[0]):
+                records = [p[1] for p in group]
+                try:
+                    if kind == 'image':
+                        _draw_images(canvas, records, _pypdf_images_lazy,
+                                     ox, oy, page_index + 1, log)
+                    elif kind == 'rect':
+                        _draw_rects(canvas, records, ox, oy)
+                    else:
+                        _draw_lines(canvas, records, ox, oy)
+                except Exception as e:
+                    label = "图片" if kind == 'image' else "矢量图形"
+                    log(f"  ⚠ 第{page_index + 1}页{label}保留失败: {e}")
 
             # --- 文本：字符级聚合成绘制单元，按版面连续性拼接转换后按位置切回重排
             #     （连续拼接保留跨单元的词上下文；字符聚合避免推断空格拆开单词；

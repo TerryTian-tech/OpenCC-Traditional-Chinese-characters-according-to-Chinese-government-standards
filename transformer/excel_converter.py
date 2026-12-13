@@ -1,4 +1,5 @@
 import codecs
+import copy
 import csv
 import os
 import re
@@ -222,14 +223,47 @@ class ExcelConverter:
                 node.set(_XML_SPACE, 'preserve')
         return 1
 
+    @staticmethod
+    def _is_indirect_call(text, paren_index):
+        head = text[:paren_index].rstrip()
+        if not head.upper().endswith('INDIRECT'):
+            return False
+        before = head[-9:-8]
+        return not (before and (before.isalnum() or before in '_.'))
+
     def _convert_formula_literals(self, text):
         if not text or '"' not in text:
             return text
 
         output = []
         cursor = index = 0
+        # 括号栈：每层括号是否位于 INDIRECT(...) 之内。INDIRECT 的字符串参数是
+        # 引用（工作表名、定义名称），而这些名称不会被转换，改字后引用即失效
+        in_indirect = []
         while index < len(text):
-            if text[index] != '"':
+            char = text[index]
+            if char == "'":
+                # 带引号的工作表名（如 '数据 (1)'!A1）：其中的括号、双引号不参与解析
+                index += 1
+                while index < len(text):
+                    if text[index] == "'":
+                        if text[index + 1:index + 2] != "'":
+                            break
+                        index += 1
+                    index += 1
+                index += 1
+                continue
+            if char == '(':
+                in_indirect.append((in_indirect[-1] if in_indirect else False)
+                                   or self._is_indirect_call(text, index))
+                index += 1
+                continue
+            if char == ')':
+                if in_indirect:
+                    in_indirect.pop()
+                index += 1
+                continue
+            if char != '"':
                 index += 1
                 continue
 
@@ -250,7 +284,11 @@ class ExcelConverter:
                 output.append(text[start:])
                 return ''.join(output)
 
-            output.append(self.cc.convert(text[start:index]))
+            literal = text[start:index]
+            if in_indirect and in_indirect[-1]:
+                output.append(literal)
+            else:
+                output.append(self.cc.convert(literal))
             cursor = index
 
         output.append(text[cursor:])
@@ -293,36 +331,71 @@ class ExcelConverter:
                 changes['conditional'] += 1
         return changes
 
+    def _add_name_aliases(self, root):
+        """
+        为转换后名称有变化的定义名称各补一个内容相同的别名，返回新增数量。
+
+        联动下拉等写法用 INDIRECT(单元格) 把单元格里的文字当作名称来引用；
+        单元格文字会被转换，名称若只有原文，引用即失效。不直接改名：公式、
+        图表、透视表等处对名称的引用都得同步改写，漏掉一处就是 #NAME?。
+        保留原名、另加别名，原有引用和转换后的文字都能解析。
+        """
+        names = root.xpath('./x:definedNames/x:definedName', namespaces=_NS)
+        # 名称不区分大小写；工作表级名称（localSheetId）与工作簿级名称各自独立
+        taken = {((node.get('name') or '').lower(), node.get('localSheetId'))
+                 for node in names}
+        added = 0
+        for index, node in enumerate(names, 1):
+            if index % 100 == 0:
+                self._check_cancelled()
+            name = node.get('name') or ''
+            converted = self.cc.convert(name)
+            key = (converted.lower(), node.get('localSheetId'))
+            if converted == name or key in taken:
+                continue
+            alias = copy.deepcopy(node)
+            alias.tail = None
+            alias.set('name', converted)
+            node.addnext(alias)
+            taken.add(key)
+            added += 1
+        return added
+
     def _convert_xml(self, raw, entry_name):
         parser = etree.XMLParser(resolve_entities=False, no_network=True, remove_blank_text=False)
         root = etree.fromstring(raw, parser)
 
-        if entry_name == 'xl/sharedStrings.xml':
-            containers = root.xpath('./x:si', namespaces=_NS)
-            category = 'shared'
-            xpath = './/x:t'
-        elif _WORKSHEET_RE.fullmatch(entry_name):
-            containers = root.xpath('.//x:c[@t="inlineStr" and not(x:f)]/x:is', namespaces=_NS)
-            category = 'inline'
-            xpath = './/x:t'
-        elif _COMMENTS_RE.fullmatch(entry_name):
-            containers = root.xpath('.//x:comment/x:text', namespaces=_NS)
-            category = 'comments'
-            xpath = './/x:t'
+        if entry_name == 'xl/workbook.xml':
+            changes = {'names': self._add_name_aliases(root)}
+            if not changes['names']:
+                return raw, changes
         else:
-            containers = root.xpath('.//tc:threadedComment', namespaces=_NS)
-            category = 'comments'
-            xpath = './tc:text'
+            if entry_name == 'xl/sharedStrings.xml':
+                containers = root.xpath('./x:si', namespaces=_NS)
+                category = 'shared'
+                xpath = './/x:t'
+            elif _WORKSHEET_RE.fullmatch(entry_name):
+                containers = root.xpath('.//x:c[@t="inlineStr" and not(x:f)]/x:is', namespaces=_NS)
+                category = 'inline'
+                xpath = './/x:t'
+            elif _COMMENTS_RE.fullmatch(entry_name):
+                containers = root.xpath('.//x:comment/x:text', namespaces=_NS)
+                category = 'comments'
+                xpath = './/x:t'
+            else:
+                containers = root.xpath('.//tc:threadedComment', namespaces=_NS)
+                category = 'comments'
+                xpath = './tc:text'
 
-        changed = 0
-        for index, container in enumerate(containers, 1):
-            if index % 100 == 0:
-                self._check_cancelled()
-            changed += self._convert_nodes(container.xpath(xpath, namespaces=_NS))
+            changed = 0
+            for index, container in enumerate(containers, 1):
+                if index % 100 == 0:
+                    self._check_cancelled()
+                changed += self._convert_nodes(container.xpath(xpath, namespaces=_NS))
 
-        changes = {category: changed}
-        if category == 'inline':
-            changes.update(self._convert_worksheet_rules(root))
+            changes = {category: changed}
+            if category == 'inline':
+                changes.update(self._convert_worksheet_rules(root))
 
         declaration = raw.lstrip().startswith(b'<?xml')
         standalone_match = _STANDALONE_RE.search(raw[:256]) if declaration else None
@@ -335,7 +408,8 @@ class ExcelConverter:
 
     @staticmethod
     def _target_category(entry_name):
-        if entry_name == 'xl/sharedStrings.xml' or _WORKSHEET_RE.fullmatch(entry_name):
+        if (entry_name in ('xl/sharedStrings.xml', 'xl/workbook.xml')
+                or _WORKSHEET_RE.fullmatch(entry_name)):
             return True
         if _COMMENTS_RE.fullmatch(entry_name):
             return True
@@ -435,7 +509,8 @@ class ExcelConverter:
         return output_path
 
     def convert_file(self, input_path, output_path):
-        stats = {'shared': 0, 'inline': 0, 'comments': 0, 'validation': 0, 'conditional': 0}
+        stats = {'shared': 0, 'inline': 0, 'comments': 0, 'validation': 0, 'conditional': 0,
+                 'names': 0}
         output_dir = os.path.dirname(os.path.abspath(output_path))
         fd, temp_path = tempfile.mkstemp(prefix='.excel_convert_', dir=output_dir)
         os.close(fd)
@@ -463,9 +538,9 @@ class ExcelConverter:
                 os.remove(temp_path)
 
         self.log('Excel 文本转换完成：共享文本 {} 项、内联单元格 {} 项、批注 {} 项、'
-                 '数据验证 {} 项、条件格式 {} 项'.format(
+                 '数据验证 {} 项、条件格式 {} 项、定义名称别名 {} 项'.format(
                      stats['shared'], stats['inline'], stats['comments'],
-                     stats['validation'], stats['conditional']))
+                     stats['validation'], stats['conditional'], stats['names']))
         return output_path
 
 

@@ -53,6 +53,10 @@ def detect_encoding(file_path, log_callback=None, force_encoding=None):
     if confidence < 0.7 or encoding in ['ISO-8859-1', 'Windows-1252', 'ASCII']:
         # 尝试常见中文编码，优先尝试GB18030
         chinese_encodings = ['GB18030', 'GBK', 'GB2312']
+        if encoding and encoding.lower().startswith('big5'):
+            # Big5 的字节按 GB18030 严格解码几乎总能成功（得到的是乱码），轮不到
+            # Big5；chardet 判为 Big5 时先按它的判断试（与下文一致，Big5 用 cp950）
+            chinese_encodings.insert(0, 'cp950' if encoding.lower() == 'big5' else encoding)
         for enc in chinese_encodings:
             try:
                 # 修复：改为全文检测，而不是只检测前1000字节
@@ -117,7 +121,7 @@ def detect_encoding(file_path, log_callback=None, force_encoding=None):
         encoding = 'utf-8'
 
     # 如果是GB2312，优先使用GB18030以确保兼容性
-    if encoding.lower() in ['GB2312', 'GBK']:
+    if encoding.lower() in ['gb2312', 'gbk']:
         log(f"将{encoding}升级为GB18030以确保更好的兼容性")
         return 'gb18030'
 
@@ -128,7 +132,7 @@ def detect_encoding(file_path, log_callback=None, force_encoding=None):
 
     # 最终回退：如果chardet检测到的是非中文编码且置信度不高，
     # 强制使用gb18030作为最终回退（中文文件最常见的ANSI编码）
-    if encoding.lower() not in ['utf-8', 'UTF-8-SIG', 'GB18030', 'GBK', 'GB2312', 'Big5']:
+    if encoding.lower() not in ['utf-8', 'utf-8-sig', 'gb18030', 'gbk', 'gb2312', 'big5']:
         if confidence < 0.5:
             log(f"chardet检测到非中文编码'{encoding}'（置信度{confidence:.4%}），回退到GB18030")
             return 'gb18030'
@@ -143,7 +147,7 @@ def safe_read_file(file_path, encoding, log_callback=None):
             log_callback(msg)
 
     # 优先尝试GB18030，因为它兼容GB2312和GBK
-    if encoding.lower() in ['GB2312', 'GBK']:
+    if encoding.lower() in ['gb2312', 'gbk']:
         try:
             with open(file_path, 'r', encoding='GB18030', errors='strict') as f:
                 return f.read()
