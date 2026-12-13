@@ -20,7 +20,7 @@ OpenCC开放中文转换 - 将混杂不同标准的繁体字形转换为《通�
 
 本仓库仍以《通用规范汉字表》为依据，提供基于[OpenCC](https://github.com/BYVoid/OpenCC)转换引擎的、从港/台标准以及各种标准和旧字形混杂的“繁体”到《通用规范汉字表》的规范繁体字形转换方案。本仓库创建前，从简体到《通用规范汉字表》的规范繁体字形的转换，在Github上已有成熟方案：[OpenCC 简繁转换之通用规范汉字标准](https://github.com/amorphobia/opencc-tonggui)，本仓库亦提供了基于OpenCC原版转换字表和词典、按照《通用规范汉字表》要求修订后的繁⇄简转换字表和词典，以满足基本的繁⇄简双向转换需要。具体差异可以查看[转换方案设计说明](https://github.com/TerryTian-tech/OpenCC-Traditional-Chinese-characters-according-to-Chinese-government-standards/blob/main/doc/%E3%80%8A%E9%80%9A%E7%94%A8%E8%A7%84%E8%8C%83%E6%B1%89%E5%AD%97%E8%A1%A8%E3%80%8B%E8%A7%84%E8%8C%83%E7%B9%81%E4%BD%93%E8%BD%AC%E6%8D%A2%E6%96%B9%E6%A1%88%E8%AE%BE%E8%AE%A1%E8%AF%B4%E6%98%8E.md)。
 
-本仓库同时提供了一个Python转换程序，能够实现Word文档（DOC/DOCX）、文本文件（TXT、MD）、电子出版文件（EPUB）和字幕文件（SRT、ASS/SSA、LRC）的繁体字形转换，并对PDF的繁体字形转换提供有限支持。该程序亦以[OpenCC](https://github.com/BYVoid/OpenCC)作为转换引擎。该程序的更新历史可参见[「规范繁体字形转换器」更新日志](https://github.com/TerryTian-tech/OpenCC-Traditional-Chinese-characters-according-to-Chinese-government-standards/blob/main/doc/「规范繁体字形转换器」更新历史日志.md)。
+本仓库同时提供了一个Python转换程序，能够实现Word文档（DOC/DOCX）、Excel/CSV文件（XLS/XLSX/XLSM/XLTX/XLTM/CSV）、网页文件（HTML/HTM）、文本文件（TXT、MD）、电子出版文件（EPUB）和字幕文件（SRT、ASS/SSA、LRC）的繁体字形转换，并对PDF的繁体字形转换提供有限支持。该程序亦以[OpenCC](https://github.com/BYVoid/OpenCC)作为转换引擎。该程序的更新历史可参见[「规范繁体字形转换器」更新日志](https://github.com/TerryTian-tech/OpenCC-Traditional-Chinese-characters-according-to-Chinese-government-standards/blob/main/doc/「规范繁体字形转换器」更新历史日志.md)。
 
 ## 使用说明
 > [!NOTE]
@@ -84,7 +84,7 @@ patch:
 第五步：打开“小狼毫”输入法，在“中”字图标上点击鼠标右键，选择“重新部署”即可。
 
 ### 3. 使用本仓库的规范繁体转换程序
-“transformer”文件夹下提供了一套模块化的 Python 转换程序，由 `main.py` 作为程序入口统一调度，内部为 `constants.py`（版本常量）、`updater.py`（在线更新检测）、`text_converter.py`（TXT/SRT/ASS/LRC 转换与编码检测）、`epub_converter.py`（EPUB转换模块）、`pdf_converter.py`（PDF转换模块）、`doc_converter.py`（Word 文档转换）和 `text_tab.py`（文字转换页）七个模块*。如果使用者希望从源码自行部署转换程序，可以按以下说明操作。
+“transformer”文件夹下提供了一套模块化的 Python 转换程序，由 `main.py` 作为程序入口统一调度，内部为 `constants.py`（版本常量）、`updater.py`（在线更新检测）、`text_converter.py`（TXT/SRT/ASS/LRC 转换与编码检测）、`excel_converter.py`（Excel/CSV转换模块）、`epub_converter.py`（EPUB转换模块）、`pdf_converter.py`（PDF转换模块）、`html_converter.py`（网页文件转换）、`doc_converter.py`（Word 文档转换）和 `text_tab.py`（文字转换页）八个模块*。如果使用者希望从源码自行部署转换程序，可以按以下说明操作。
 
 * AI转换模块作为第三方库引入，不进入主仓库的 Git 历史，亦不受 Apache 2.0 许可证覆盖。可进入 [LLMCC](https://github.com/TerryTian-tech/LLMCC) 仓库查看了解该模块详情。
 
@@ -103,7 +103,7 @@ $null = New-Item -ItemType Directory -Path $dest -Force; Copy-Item -Path "..\jie
 python main.py
 ```
 
-在 Linux 发行版下，可使用 “transformer-linux” 文件夹下的转换程序。该程序仅支持 DOCX 文档、文本文件、EPUB、PDF 和字幕文件的繁体字形转换，暂不支持DOC文档的转换。使用者需部署好 Python 运行环境，然后打开终端，执行以下命令安装依赖并运行：
+在 Linux 发行版下，可使用 “transformer-linux” 文件夹下的转换程序。该程序仅支持 DOCX 文档、Excel/CSV文件、网页文件、文本文件、EPUB、PDF 和字幕文件的繁体字形转换，暂不支持 DOC 文档的转换。使用者需部署好 Python 运行环境，然后打开终端，执行以下命令安装依赖并运行：
 
 ```bash
 git clone https://github.com/TerryTian-tech/OpenCC-Traditional-Chinese-characters-according-to-Chinese-government-standards.git
@@ -118,6 +118,8 @@ python3 main.py
 ```
 
 结巴分词支持词典位于jieba目录下，其中现代汉语分词词典来自[结巴分词仓库](https://github.com/fxsjy/jieba)，古汉语分词默认词典使用了[Dingyuan Wang](https://github.com/gumblex)制作的[jiebazhc](https://github.com/The-Orizon/nlputils)。Windows 10/11 上如需结巴分词功能，请前往OpenCC官方仓库[下载并提取](https://github.com/BYVoid/OpenCC/releases/download/ver.1.4.2/OpenCC-1.4.2-windows-x64-portable.zip) bin\plugins下的文件复制到你本地的OpenCC目录下（可运行 `pip show opencc` 命令查看OpenCC所在位置，Linux无需此步）。
+
+Excel转换支持XLSX、XLSM、XLTX、XLTM，直接修改OOXML包内的共享文本、内联单元格文本和批注，单元格公式、工作表名称、图表、文本框、宏及其他工作簿部件不作转换；列表型数据验证和条件格式中的字符串字面量会转换，公式引用保持不变。Win10/11和Win7版本可通过Microsoft Excel或WPS Office自动将旧版XLS另存为XLSM再转换，输出文件名形如`convert_a.xls.xlsm`，VBA宏部件保留但禁止在转换期间自动执行；Linux版本请先手动将XLS另存为XLSX或XLSM。受密码加密的文件请先解密。
 
 > [!NOTE]
 >在Windows系统上，部分情况下转换doc文档时会出现错误提示“AttributeError: module ‘win32com.gen_py.00020905-0000-4B30-A977-D214852036FFx0x3x0’ has no attribute ‘CLSIDToClassMap’”。如出现该错误，可尝试删除C:\Users\administrator（注：此处为你的计算机用户名，默认名称为administrator或admin，如有微软账户一般则为微软账户名）\AppData\Local\Temp\gen_py\3.13(注：此处为你安装的Python版本号)下的缓存文件夹00020905-0000-4B30-A977-D214852036FFx0x3x0，再重新运行转换器。如果错误提示代号并非00020905-0000-4B30-A977-D214852036FFx0x3x0，亦可照此操作以排除故障。
@@ -152,14 +154,14 @@ python3 main.py
 | 组件 | 版本 | 说明 |
 |-----|------|-----|
 | [OpenCC](https://github.com/BYVoid/OpenCC) | 1.4.2 | 开源中文繁简转换库 |
-| [LLMCC](https://github.com/TerryTian-tech/LLMCC) | 0.3.3 | 「规范繁体字形转换器」AI繁简转换独立模块 |
+| [LLMCC](https://github.com/TerryTian-tech/LLMCC) | 0.3.4 | 「规范繁体字形转换器」AI繁简转换独立模块 |
 | [Python-docx](https://github.com/python-openxml/python-docx) | 1.2.0 | Word 文档处理库 |
 | [Pywin32](https://github.com/mhammond/pywin32) | 312 | Python for Win32 扩展 |
 | [PySide6](https://www.qt.io/qt-for-python) | 6.11.2 | Qt for Python GUI 框架 |
 | [Chardet](https://github.com/chardet/chardet) | 7.7.0 | 字符编码检测库 |
 | [Certifi](https://pypi.org/project/certifi/) | 2026.11.20 | Mozilla 根证书库 |
 | [Beautifulsoup4](https://pypi.org/project/beautifulsoup4/) | 4.15.0 | HTML和XML文档解析库 |
-| [lxml](https://github.com/lxml/lxml) | 6.1.3 | 大型文档和XML处理库 |
+| [lxml](https://github.com/lxml/lxml) | 6.2.1 | 大型文档和XML处理库 |
 | [pdf-oxide](https://pypi.org/project/pdf-oxide/) | 0.3.78 | PDF 文件解析与重建库 |
 | [Pillow](https://python-pillow.github.io/) | 13.0.0 | 图像处理库，用于 PDF 扫描页栅格化保留 |
 
