@@ -60,9 +60,9 @@ OpenCC转换的配置文件存于本仓库的“t2gov”文件夹下，使用者
 
 第二步：安装“小狼毫”输入法，按照默认配置一步步完成安装即可。
 
-第三步：将本开源仓库 rime 文件夹中的 `t2gov_keep_simp.json` 、 `TGCharacters_keep_simp.ocd2` 、 `TGPhrases.ocd2` 这三个文件保存到本地，并复制到 `C:\Program Files\Rime\weasel-0.17.4\data\opencc` 下。
+第三步：将本开源仓库 rime 文件夹中的 `t2gov_keep_simp.json` 、 `TGCharacters_keep_simp.ocd2` 、 `TGPhrases.ocd2` 这三个文件保存到本地，并复制到 `C:\Program Files\Rime\weasel-0.18.0\data\opencc` 下。
 
-注意：这里的路径是以0.17.4版本在Windows环境下为例。假如安装的输入法版本是0.17.5，那么文件夹名就为 `weasel-0.17.5` 。
+注意：这里的路径是以0.18.0版本在Windows环境下为例。假如安装的输入法版本是0.18.1，那么文件夹名就为 `weasel-0.18.1` 。
 
 第四步：在小狼毫的用户文件夹（Windows下的路径为`C:\Users\（你的计算机用户名）\AppData\Roaming\Rime`）下新建文本文件，写入如下内容：
 
@@ -70,13 +70,17 @@ OpenCC转换的配置文件存于本仓库的“t2gov”文件夹下，使用者
 # luna_pinyin.custom.yaml
 
 patch:
-  switches:
-    - name: simplification
-      reset: 1
+  switches/@2:
+    options: [ zh_hant, zh_hans, zh_hant_hk, zh_hant_tw, zh_hant_CN ]
+    states: [ 傳統漢字, 简化字, 香港字形, 臺灣字形, 规范繁体 ]
+    abbrev: [ 漢, 简, 港, 臺, 规 ]
+    reset: 4
 
-  simplifier:
+  engine/filters/@before last: simplifier@zh_hant_CN
+
+  zh_hant_CN:
+    option_name: zh_hant_CN
     opencc_config: t2gov_keep_simp.json
-    option_name: simplification
 ```
 
 点击“文件-另存为”，文件名填写 `luna_pinyin.custom.yaml`，保存类型填写“所有文件”，编码选择“UTF-8”。
