@@ -72,8 +72,8 @@ OpenCC转换的配置文件存于本仓库的“t2gov”文件夹下，使用者
 patch:
   switches/@2:
     options: [ zh_hant, zh_hans, zh_hant_hk, zh_hant_tw, zh_hant_cn ]
-    states: [ 傳統漢字, 简化字, 香港字形, 臺灣字形, 规范繁体 ]
-    abbrev: [ 漢, 简, 港, 臺, 规 ]
+    states: [ 傳統漢字, 简化字, 香港字形, 臺灣字形, 規範繁體 ]
+    abbrev: [ 漢, 简, 港, 臺, 規 ]
     reset: 4
 
   engine/filters/@before last: simplifier@zh_hant_cn
